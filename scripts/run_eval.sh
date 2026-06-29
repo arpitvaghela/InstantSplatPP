@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Change the absolute path first!
-DATA_ROOT_DIR="your_data_root_directory"  # Set your data root directory here
+DATA_ROOT_DIR="/scratch/avaghel3/datasets/InstantSplat"  # Set your data root directory here
 OUTPUT_DIR="output_eval_XL_vggt_x3"
 PRIOR_MODEL_TYPE="vggt"
 #PRIOR_CKPT_PATH="facebook/map-anything"
