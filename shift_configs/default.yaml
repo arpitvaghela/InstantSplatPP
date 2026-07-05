@@ -1,0 +1,39 @@
+# Camera-shift configuration for shift_render_waymo.py.
+#
+# All shifts are expressed in the Waymo *vehicle* frame (forward-left-up), matching
+# scene_dir/ego_pose + scene_dir/extrinsics conventions:
+#   forward/backward = +x/-x, left/right = +y/-y, up/down = +z/-z (meters).
+# Rotation perturbations (pitch/yaw/roll, degrees) are also in that frame:
+#   roll = about forward(x), pitch = about left(y), yaw = about up(z).
+#
+# shift_render_waymo.py converts both into MapAnything's own per-job world frame via the
+# scale+rotation alignment validated in verify_shift_alignment.py before rendering.
+
+fixed:
+  - name: left_1m
+    left_m: 1.0
+  - name: left_3m
+    left_m: 3.0
+  - name: right_1m
+    left_m: -1.0
+  - name: right_3m
+    left_m: -3.0
+  - name: forward_1m
+    forward_m: 1.0
+  - name: forward_3m
+    forward_m: 3.0
+  - name: backward_1m
+    forward_m: -1.0
+  - name: backward_3m
+    forward_m: -3.0
+
+random:
+  enabled: true
+  num_samples: 5
+  seed: 0
+  forward_m: [-3.0, 3.0]
+  left_m: [-3.0, 3.0]
+  up_m: [-0.5, 0.5]
+  pitch_deg: [-5.0, 5.0]
+  yaw_deg: [-5.0, 5.0]
+  roll_deg: [-5.0, 5.0]

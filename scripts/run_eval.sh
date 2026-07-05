@@ -12,14 +12,14 @@ DATASETS=(
 )
 
 SCENES=(
-    Family
-    Horse
-    Ballroom
-    Barn
-    Church
-    Francis
-    Ignatius
-    Museum
+    # Family
+    Horse2
+    # Ballroom
+    # Barn
+    # Church
+    # Francis
+    # Ignatius
+    # Museum
 
     # bench
     # bicycle
@@ -37,8 +37,8 @@ N_VIEWS=(
 )
 
 gs_train_iter=(
-    # 200
-    1000
+    200
+    # 1000
 )
 
 # Function to get the id of an available GPU
@@ -57,7 +57,7 @@ run_on_gpu() {
     local N_VIEW=$4
     local gs_train_iter=$5
     SOURCE_PATH=${DATA_ROOT_DIR}/${DATASET}/${SCENE}/24_views/
-    GT_POSE_PATH=${DATA_ROOT_DIR}/${DATASET}/${SCENE}/
+    # GT_POSE_PATH=${DATA_ROOT_DIR}/${DATASET}/${SCENE}/
     IMAGE_PATH=${SOURCE_PATH}images
     MODEL_PATH=./${OUTPUT_DIR}/${DATASET}/${SCENE}/${N_VIEW}_views
     local SCENE_START
@@ -130,7 +130,7 @@ run_on_gpu() {
     > ${MODEL_PATH}/03_render_train.log 2>&1
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] Rendering completed. Log saved in ${MODEL_PATH}/03_render_train.log"
 
-    # (4) Render-Testing_View
+    # (5) Render-Testing_View
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting rendering testing views..."
     CUDA_VISIBLE_DEVICES=${GPU_ID} python ./render.py \
     -s ${SOURCE_PATH} \

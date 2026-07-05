@@ -1,6 +1,7 @@
 ```sh
-module load cuda-12.1.1-gcc-12.1.0 gcc-11.2.0-gcc-11.2.0 mamba/latest 
 
+
+module load cuda-12.1.1-gcc-12.1.0 gcc-11.2.0-gcc-11.2.0 mamba/latest 
 mamba create -p /data/yyang305/avaghel3/driving_recon/envs/instantsplat python=3.10.13 cmake=3.14.0 -y
 
 source activate /data/yyang305/avaghel3/driving_recon/envs/instantsplat
@@ -43,4 +44,15 @@ pip install -v --no-build-isolation ./submodules/fused-ssim
 cd croco/models/curope/
 python setup.py build_ext --inplace
 cd ../../../
+```
+
+
+Waymo processing
+```sh 
+python init_geo_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/training/ --batch_size 4 --num_workers 2 --writer_workers 10
+```
+
+Waymo train and render
+```
+CUDA_VISIBLE_DEVICES=0,1 python train_and_render_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/training/ --scene_ids 000 001 002 003 004 005 006 007 008 009 010 --gpus 0 1 --debug
 ```
