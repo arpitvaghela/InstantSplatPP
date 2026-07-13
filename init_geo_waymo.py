@@ -548,7 +548,7 @@ def main():
                         help="Path to a split dir containing scene subfolders, e.g. .../waymo/processed/validation")
     parser.add_argument("--scene_ids", type=str, nargs="+", default=None)
     parser.add_argument("--cam_ids", type=parse_index_list, default="0,1,2")
-    parser.add_argument("--variants", type=str, nargs="+", default=list(VARIANTS), choices=list(VARIANTS),
+    parser.add_argument("--variants", type=str, nargs="+", default=["ma"], choices=list(VARIANTS),
                         help="Point-init variants to write (pilot A/B). Dirs are sparse_{combo}{variant}.")
     parser.add_argument("--plain", action="store_true",
                         help="Write the single requested variant WITHOUT a dir suffix (fleet mode, "

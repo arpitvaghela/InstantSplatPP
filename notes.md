@@ -2,6 +2,7 @@
 
 
 module load cuda-12.1.1-gcc-12.1.0 gcc-11.2.0-gcc-11.2.0 mamba/latest 
+
 mamba create -p /data/yyang305/avaghel3/driving_recon/envs/instantsplat python=3.10.13 cmake=3.14.0 -y
 
 source activate /data/yyang305/avaghel3/driving_recon/envs/instantsplat
@@ -49,10 +50,23 @@ cd ../../../
 
 Waymo processing
 ```sh 
-python init_geo_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/training/ --batch_size 4 --num_workers 2 --writer_workers 10
+module load cuda-12.1.1-gcc-12.1.0 gcc-11.2.0-gcc-11.2.0 mamba/latest
+source activate /data/yyang305/avaghel3/driving_recon/envs/instantsplat
+
+python init_geo_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/validation/ --batch_size 4 --num_workers 4 --writer_workers 20 --plain
+# for data curation
+python init_geo_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/training/ --batch_size 4 --num_workers 4 --writer_workers 20 --variant ma li
 ```
 
 Waymo train and render
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python train_and_render_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/validation/ --gpus 0 1 --overwrite 
 ```
-CUDA_VISIBLE_DEVICES=0,1 python train_and_render_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/training/ --scene_ids 000 001 002 003 004 005 006 007 008 009 010 --gpus 0 1 --debug
+
+```bash
+module load cuda-12.1.1-gcc-12.1.0 gcc-11.2.0-gcc-11.2.0 mamba/latest
+source activate /data/yyang305/avaghel3/driving_recon/envs/instantsplat
+python shift_render_waymo.py \
+        --data_root /scratch/avaghel3/datasets/waymo/processed/validation \
+        --iterations 500 --gpus 0 1 --workers_per_gpu 8 # --variant 
 ```
