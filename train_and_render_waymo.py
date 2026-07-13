@@ -68,8 +68,11 @@ def parse_index_list(s):
     return sorted(set(int(x) for x in s.split(",") if x.strip() != ""))
 
 
-def combo_tag(combo):
-    return "".join(str(c) for c in combo)
+def combo_tag(combo, variant=""):
+    """Path tag for a combo, optionally with an init variant suffix (ma/li/fu). The tag is used
+    verbatim as the sparse_<tag>/model_<tag> dir suffix and as train.py's --n_views, so appending
+    the variant selects sparse_012fu/model_012fu etc. Empty variant == the plain fleet layout."""
+    return "".join(str(c) for c in combo) + variant
 
 
 def leave_one_out_combos(cam_ids):
@@ -93,7 +96,7 @@ def suppress_output():
 # Training
 # --------------------------------------------------------------------------------------
 
-def build_train_args(source_path, model_path, combo, checkpoints):
+def build_train_args(source_path, model_path, combo, checkpoints, variant=""):
     from arguments import ModelParams, OptimizationParams, PipelineParams
 
     parser = ArgumentParser()
@@ -111,12 +114,19 @@ def build_train_args(source_path, model_path, combo, checkpoints):
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default=None)
 
-    tag = combo_tag(combo)
+    tag = combo_tag(combo, variant)
     iterations = max(checkpoints)
     argv = [
+        # Pass the numeric-only combo to argparse: ModelParams infers type=int for --n_views,
+        # so a variant tag like "012fu" raises SystemExit (uncatchable in the worker). The plain
+        # digits ("012") coerce to an int fine and are overwritten by the tag on the next line.
         "-s", str(source_path), "-m", str(model_path), "-r", "1",
-        "--n_views", tag, "--iterations", str(iterations),
-        "--pp_optimizer", "--optim_pose",
+        "--n_views", combo_tag(combo), "--iterations", str(iterations),
+        "--pp_optimizer",
+        # NOTE: NO --optim_pose. init_geo_waymo.py writes exact GT global-frame poses into
+        # sparse_<combo>/0; freezing them (opt.optim_pose=False -> gaussians.P.requires_grad_(False)
+        # in train.py) keeps the reconstruction metric-by-construction, so shift rendering is exact
+        # arithmetic (cam2ego[1,3] += d) rather than an estimated transform. See shift_align.py.
     ]
     args = parser.parse_args(argv)
     args.n_views = tag  # argparse int-coerced "012" -> 12; force the string combo tag back
@@ -124,10 +134,10 @@ def build_train_args(source_path, model_path, combo, checkpoints):
     return lp, op, pp, args
 
 
-def run_training(source_path, model_path, combo, checkpoints):
+def run_training(source_path, model_path, combo, checkpoints, variant=""):
     import train as train_script
     train_script.TENSORBOARD_FOUND = False
-    lp, op, pp, args = build_train_args(source_path, model_path, combo, checkpoints)
+    lp, op, pp, args = build_train_args(source_path, model_path, combo, checkpoints, variant)
     train_script.training(
         lp.extract(args), op.extract(args), pp.extract(args),
         args.test_iterations, args.save_iterations, args.checkpoint_iterations,
@@ -139,7 +149,7 @@ def run_training(source_path, model_path, combo, checkpoints):
 # Rendering
 # --------------------------------------------------------------------------------------
 
-def build_render_args(source_path, model_path, combo, iteration, eval_mode, optim_test_pose_iter):
+def build_render_args(source_path, model_path, combo, iteration, eval_mode, optim_test_pose_iter, variant=""):
     from arguments import ModelParams, PipelineParams
 
     parser = ArgumentParser()
@@ -153,10 +163,11 @@ def build_render_args(source_path, model_path, combo, iteration, eval_mode, opti
     parser.add_argument("--infer_video", action="store_true")
     parser.add_argument("--test_fps", action="store_true")
 
-    tag = combo_tag(combo)
+    tag = combo_tag(combo, variant)
     argv = [
+        # numeric-only combo for argparse (int-typed --n_views); tag forced back below.
         "-s", str(source_path), "-m", str(model_path), "-r", "1",
-        "--n_views", tag, "--iterations", str(iteration),
+        "--n_views", combo_tag(combo), "--iterations", str(iteration),
         "--optim_test_pose_iter", str(optim_test_pose_iter),
     ]
     if eval_mode:
@@ -178,15 +189,15 @@ def build_render_args(source_path, model_path, combo, iteration, eval_mode, opti
     return model, pipeline, args
 
 
-def run_rendering(source_path, model_path, combo, iteration, target_only, optim_test_pose_iter):
+def run_rendering(source_path, model_path, combo, iteration, target_only, optim_test_pose_iter, variant=""):
     import render as render_script
 
-    model, pipeline, args = build_render_args(source_path, model_path, combo, iteration, False, optim_test_pose_iter)
+    model, pipeline, args = build_render_args(source_path, model_path, combo, iteration, False, optim_test_pose_iter, variant)
     render_script.args = args  # render_set_optimize reads this module-level global directly
     render_script.render_sets(model.extract(args), args.iterations, pipeline.extract(args), False, False, args)
 
     if target_only:
-        model2, pipeline2, args2 = build_render_args(source_path, model_path, combo, iteration, True, optim_test_pose_iter)
+        model2, pipeline2, args2 = build_render_args(source_path, model_path, combo, iteration, True, optim_test_pose_iter, variant)
         render_script.args = args2
         render_script.render_sets(model2.extract(args2), args2.iterations, pipeline2.extract(args2), False, False, args2)
 
@@ -208,13 +219,13 @@ def collect_renders(model_path, iteration, frame_id, combo, target_only, out_dir
             shutil.copy(str(src), str(out_dir / f"{frame_id}_{cam}.png"))
 
 
-def render_out_dir(scene_dir, combo, iteration):
-    tag = combo_tag(combo)
+def render_out_dir(scene_dir, combo, iteration, variant=""):
+    tag = combo_tag(combo, variant)
     return Path(scene_dir) / "images_rendered" / f"cam_{tag}_iter_{iteration}"
 
 
-def checkpoint_output_exists(scene_dir, combo, iteration, frame_id, cam_ids):
-    out_dir = render_out_dir(scene_dir, combo, iteration)
+def checkpoint_output_exists(scene_dir, combo, iteration, frame_id, cam_ids, variant=""):
+    out_dir = render_out_dir(scene_dir, combo, iteration, variant)
     return all((out_dir / f"{frame_id}_{cam}.png").exists() for cam in cam_ids)
 
 
@@ -264,7 +275,7 @@ class NullTimingLog:
 # Worker pool
 # --------------------------------------------------------------------------------------
 
-def worker_main(worker_id, gpu_id, job_queue, status_queue, checkpoints, optim_test_pose_iter, keep_intermediates):
+def worker_main(worker_id, gpu_id, job_queue, status_queue, checkpoints, optim_test_pose_iter, variant=""):
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)  # must happen before torch (or anything CUDA-touching) is imported
     import torch
     with suppress_output():
@@ -273,21 +284,21 @@ def worker_main(worker_id, gpu_id, job_queue, status_queue, checkpoints, optim_t
             if job is None:
                 break
             scene_id, scene_dir, frame_id, combo, cam_ids = job
-            tag = combo_tag(combo)
+            tag = combo_tag(combo, variant)
             work_dir = Path(scene_dir) / "instantsplat_work" / frame_id
             model_path = work_dir / f"model_{tag}"
             target_only = [c for c in cam_ids if c not in combo]
             try:
                 status_queue.put((worker_id, "status", scene_id, frame_id, tag, "training", 0.0))
                 t0 = time.perf_counter()
-                run_training(work_dir, model_path, combo, checkpoints)
+                run_training(work_dir, model_path, combo, checkpoints, variant)
                 status_queue.put((worker_id, "timing", scene_id, frame_id, tag, "train", time.perf_counter() - t0))
 
                 for it in sorted(checkpoints):
                     status_queue.put((worker_id, "status", scene_id, frame_id, tag, f"render@{it}", 0.0))
                     t0 = time.perf_counter()
-                    run_rendering(work_dir, model_path, combo, it, target_only, optim_test_pose_iter)
-                    out_dir = render_out_dir(scene_dir, combo, it)
+                    run_rendering(work_dir, model_path, combo, it, target_only, optim_test_pose_iter, variant)
+                    out_dir = render_out_dir(scene_dir, combo, it, variant)
                     collect_renders(model_path, it, frame_id, combo, target_only, out_dir)
                     status_queue.put((worker_id, "timing", scene_id, frame_id, tag, f"render_{it}", time.perf_counter() - t0))
 
@@ -295,8 +306,8 @@ def worker_main(worker_id, gpu_id, job_queue, status_queue, checkpoints, optim_t
             except Exception as e:
                 status_queue.put((worker_id, "failed", scene_id, frame_id, tag, str(e), 0.0))
             finally:
-                if not keep_intermediates:
-                    shutil.rmtree(model_path, ignore_errors=True)
+                # model_path (checkpoints, point clouds, pose files) is always kept on disk so
+                # shift_render_waymo.py can run against it later.
                 gc.collect()
                 torch.cuda.empty_cache()
 
@@ -313,6 +324,9 @@ def main():
     parser.add_argument("--cam_ids", type=parse_index_list, default="0,1,2",
                          help="Comma-separated camera indices forming the full set; must match what "
                               "init_geo_waymo.py was run with (same leave-one-out combos are trained)")
+    parser.add_argument("--variant", type=str, default="",
+                         help="init_geo variant suffix to train (ma|li|fu -> sparse_<combo><variant> / "
+                              "model_<combo><variant>). Empty (default) = plain sparse_<combo> (fleet layout).")
     parser.add_argument("--checkpoints", type=int, nargs="+", default=DEFAULT_CHECKPOINTS,
                          help="Training iterations to checkpoint + render at")
     parser.add_argument("--optim_test_pose_iter", type=int, default=100, # default 500
@@ -322,10 +336,6 @@ def main():
     parser.add_argument("--start", type=int, default=None)
     parser.add_argument("--end", type=int, default=None)
     parser.add_argument("--step", type=int, default=1)
-    parser.add_argument("--keep_intermediates", action="store_true",
-                         help="Keep each (frame, combo)'s model_path (checkpoints, point clouds, pose files) "
-                              "instead of deleting it after rendering -- needed if shift_render_waymo.py will "
-                              "later run against this data_root (e.g. a validation split)")
     parser.add_argument("--overwrite", action="store_true",
                          help="Reprocess (frame, combo) jobs even if their final-checkpoint renders already exist")
     parser.add_argument("--num_workers", type=int, default=None,
@@ -362,12 +372,12 @@ def main():
     ready_jobs = []
     skipped = 0
     for scene_id, scene_dir, frame_id, combo in jobs_plan:
-        work_dir = Path(scene_dir) / "instantsplat_work" / frame_id / f"sparse_{combo_tag(combo)}"
+        work_dir = Path(scene_dir) / "instantsplat_work" / frame_id / f"sparse_{combo_tag(combo, args.variant)}"
         if not work_dir.exists():
-            console.log(f"[yellow]skip[/yellow] scene {scene_id} frame {frame_id} combo {combo_tag(combo)}: "
+            console.log(f"[yellow]skip[/yellow] scene {scene_id} frame {frame_id} combo {combo_tag(combo, args.variant)}: "
                         f"{work_dir} missing (run init_geo_waymo.py first)")
             continue
-        if not args.overwrite and checkpoint_output_exists(scene_dir, combo, final_iter, frame_id, args.cam_ids):
+        if not args.overwrite and checkpoint_output_exists(scene_dir, combo, final_iter, frame_id, args.cam_ids, args.variant):
             skipped += 1
             continue
         ready_jobs.append((scene_id, scene_dir, frame_id, combo, args.cam_ids))
@@ -399,7 +409,7 @@ def main():
         p = ctx.Process(
             target=worker_main,
             args=(worker_id, gpu_ids[worker_id % len(gpu_ids)], job_queue, status_queue,
-                  args.checkpoints, args.optim_test_pose_iter, args.keep_intermediates),
+                  args.checkpoints, args.optim_test_pose_iter, args.variant),
             daemon=True,
         )
         p.start()
@@ -415,7 +425,7 @@ def main():
     # worker, requeue whatever job it was on (up to MAX_JOB_RETRIES), and replace the worker so
     # the rest of the pool keeps making progress instead of silently losing capacity job by job.
     MAX_JOB_RETRIES = 2
-    job_lookup = {(job[0], job[2], combo_tag(job[3])): job for job in ready_jobs}
+    job_lookup = {(job[0], job[2], combo_tag(job[3], args.variant)): job for job in ready_jobs}
     in_flight = {i: None for i in range(num_workers)}
     retry_counts = {}
 
