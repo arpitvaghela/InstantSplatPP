@@ -61,6 +61,8 @@ python init_geo_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/
 Waymo train and render
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python train_and_render_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/validation/ --gpus 0 1 --overwrite 
+
+CUDA_VISIBLE_DEVICES=0,1 python train_and_render_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/training/ --gpus 0 1 --workers_per_gpu 6 --checkpoints 100 250 500
 ```
 
 ```bash

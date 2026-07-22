@@ -167,14 +167,16 @@ def undistort_frame_centered(scene_dir, frame_id, cam_ids, out_dir):
 
 def load_lidar_ego(scene_dir, frame_id):
     """(M,3) metric ego-frame LiDAR points from lidar/{frame}.bin (float32 rows:
-    origins 3, points 3, flows 3, flow_class 1). Returns None if the file is absent."""
+    origins 3, points 3, flows 3, flow_class 1, ground_labels 1, intensities 1,
+    elongations 1, laser_ids 1 -- 14 total, matching waymo_sourceloader.py).
+    Returns None if the file is absent."""
     path = os.path.join(scene_dir, "lidar", f"{frame_id}.bin")
     if not os.path.exists(path):
         return None
     raw = np.fromfile(path, dtype=np.float32)
-    if raw.size % 10 != 0:
+    if raw.size % 14 != 0:
         return None
-    return raw.reshape(-1, 10)[:, 3:6].astype(np.float64)
+    return raw.reshape(-1, 14)[:, 3:6].astype(np.float64)
 
 
 def project_lidar_to_cams(pts_ego, cam_ids, cam_info, cam2ego_by_cam):
