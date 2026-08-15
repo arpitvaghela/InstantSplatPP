@@ -24,6 +24,7 @@ from pathlib import Path
 from plyfile import PlyData, PlyElement
 from utils.sh_utils import SH2RGB
 from scene.gaussian_model import BasicPointCloud
+from numpy.lib.recfunctions import structured_to_unstructured
 
 class CameraInfo(NamedTuple):
     uid: int
@@ -214,9 +215,10 @@ def readColmapCamerasInterp(cam_extrinsics, cam_intrinsics, images_folder, model
 def fetchPly(path):
     plydata = PlyData.read(path)
     vertices = plydata['vertex']
-    positions = np.vstack([vertices['x'], vertices['y'], vertices['z']]).T
-    colors = np.vstack([vertices['red'], vertices['green'], vertices['blue']]).T / 255.0
-    normals = np.vstack([vertices['nx'], vertices['ny'], vertices['nz']]).T
+    data = vertices.data
+    positions = structured_to_unstructured(data[["x", "y", "z"]])
+    colors = structured_to_unstructured(data[["red", "green", "blue"]]).astype(np.float64) / 255.0
+    normals = structured_to_unstructured(data[["nx", "ny", "nz"]])
     return BasicPointCloud(points=positions, colors=colors, normals=normals)
 
 def storePly(path, xyz, rgb):
