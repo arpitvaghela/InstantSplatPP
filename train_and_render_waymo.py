@@ -80,8 +80,8 @@ def leave_one_out_combos(cam_ids):
     Duplicated from init_geo_waymo.py (rather than imported) to keep that module's heavy
     open3d/dust3r import chain out of worker processes -- see note above."""
     combos = [tuple(cam_ids)]
-    # for excluded in cam_ids:
-    #     combos.append(tuple(c for c in cam_ids if c != excluded))
+    for excluded in cam_ids:
+        combos.append(tuple(c for c in cam_ids if c != excluded))
     return combos
 
 
@@ -275,7 +275,7 @@ class NullTimingLog:
 # Worker pool
 # --------------------------------------------------------------------------------------
 
-def worker_main(worker_id, gpu_id, job_queue, status_queue, checkpoints, optim_test_pose_iter, variant=""):
+def worker_main(worker_id, gpu_id, job_queue, status_queue, checkpoints, optim_test_pose_iter, variant="", clean_up=False):
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)  # must happen before torch (or anything CUDA-touching) is imported
     import torch
     with suppress_output():
@@ -301,6 +301,12 @@ def worker_main(worker_id, gpu_id, job_queue, status_queue, checkpoints, optim_t
                     out_dir = render_out_dir(scene_dir, combo, it, variant)
                     collect_renders(model_path, it, frame_id, combo, target_only, out_dir)
                     status_queue.put((worker_id, "timing", scene_id, frame_id, tag, f"render_{it}", time.perf_counter() - t0))
+
+                if clean_up:
+                    # init_geo_waymo.py's sparse_<tag>/{0,1} (points3D.ply, confidence, COLMAP
+                    # cameras/images) is only needed as train.py's input; once training + every
+                    # checkpoint render above succeeded, model_<tag> is self-sufficient.
+                    shutil.rmtree(work_dir / f"sparse_{tag}", ignore_errors=True)
 
                 status_queue.put((worker_id, "done", scene_id, frame_id, tag, "", 0.0))
             except Exception as e:
@@ -338,6 +344,10 @@ def main():
     parser.add_argument("--step", type=int, default=1)
     parser.add_argument("--overwrite", action="store_true",
                          help="Reprocess (frame, combo) jobs even if their final-checkpoint renders already exist")
+    parser.add_argument("--clean_up", action="store_true",
+                         help="Delete each job's init_geo_waymo.py output (sparse_<tag>/{0,1}: point "
+                              "clouds + COLMAP cameras) once its training + all checkpoint renders "
+                              "succeed, to free scratch space. model_<tag> is kept.")
     parser.add_argument("--num_workers", type=int, default=None,
                          help="Total concurrent train+render workers; defaults to workers_per_gpu * len(gpus)")
     parser.add_argument("--workers_per_gpu", type=int, default=2)
@@ -409,7 +419,7 @@ def main():
         p = ctx.Process(
             target=worker_main,
             args=(worker_id, gpu_ids[worker_id % len(gpu_ids)], job_queue, status_queue,
-                  args.checkpoints, args.optim_test_pose_iter, args.variant),
+                  args.checkpoints, args.optim_test_pose_iter, args.variant, args.clean_up),
             daemon=True,
         )
         p.start()
