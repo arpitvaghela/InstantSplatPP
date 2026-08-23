@@ -216,9 +216,17 @@ def fetchPly(path):
     plydata = PlyData.read(path)
     vertices = plydata['vertex']
     data = vertices.data
-    positions = structured_to_unstructured(data[["x", "y", "z"]])
-    colors = structured_to_unstructured(data[["red", "green", "blue"]]).astype(np.float64) / 255.0
-    normals = structured_to_unstructured(data[["nx", "ny", "nz"]])
+    # copy=True is REQUIRED, not an optimization opt-out: without it
+    # structured_to_unstructured returns a strided VIEW into the PLY record array. This
+    # layout's record is 27 bytes (6 x float32 + 3 x uint8), so a ["x","y","z"] view has
+    # strides (27, 4), and 27 is not a multiple of float32's itemsize -- torch.from_numpy
+    # then rejects it ("given numpy array strides not a multiple of the element byte size"),
+    # which is what GaussianModel.create_from_pcd does to pcd.points for its distCUDA2 scale
+    # init. The copy also drops the whole record array once fetchPly returns. `colors` gets a
+    # copy for free from .astype(np.float64), but is made explicit here for symmetry.
+    positions = structured_to_unstructured(data[["x", "y", "z"]], copy=True)
+    colors = structured_to_unstructured(data[["red", "green", "blue"]], copy=True).astype(np.float64) / 255.0
+    normals = structured_to_unstructured(data[["nx", "ny", "nz"]], copy=True)
     return BasicPointCloud(points=positions, colors=colors, normals=normals)
 
 def storePly(path, xyz, rgb):

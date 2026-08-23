@@ -1,5 +1,6 @@
 """Regression test for fetchPly: verifies the vectorized field-extraction path produces
-bit-identical output to the original per-field plydata['vertex']['fieldname'] loop.
+bit-identical output to the original per-field plydata['vertex']['fieldname'] loop, AND
+that each returned array owns contiguous memory rather than aliasing the PLY record array.
 Self-contained -- generates its own tiny synthetic PLY fixture, no real Waymo data needed.
 
 Run: python3 test_fetch_ply.py
@@ -51,6 +52,27 @@ def oracle_fetch(arr):
     return positions, colors, normals
 
 
+def check_memory_layout(pcd):
+    """fetchPly's contract is plain contiguous arrays, not strided views into the PLY's
+    structured record array. structured_to_unstructured returns a VIEW by default: for this
+    layout (6 x float32 + 3 x uint8) the record is 27 bytes, so a ["x","y","z"] view has
+    strides (27, 4) -- 27 is not a multiple of float32's 4-byte itemsize, and
+    torch.from_numpy rejects it with "given numpy array strides not a multiple of the
+    element byte size". That is exactly what breaks GaussianModel.create_from_pcd's
+    distCUDA2 scale init (scene/gaussian_model.py, torch.from_numpy(np.asarray(pcd.points))).
+    Value equality alone does not catch it, hence this separate check."""
+    ok = True
+    for name, act in (("points", pcd.points), ("colors", pcd.colors), ("normals", pcd.normals)):
+        contiguous = act.flags["C_CONTIGUOUS"]
+        stride_ok = all(s % act.itemsize == 0 for s in act.strides)
+        good = contiguous and stride_ok
+        print(f"{name} layout: {'PASS' if good else 'FAIL'} "
+              f"(contiguous={contiguous} strides={act.strides} itemsize={act.itemsize})")
+        if not good:
+            ok = False
+    return ok
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         fixture_path = Path(tmp) / "fixture.ply"
@@ -71,6 +93,9 @@ def main():
             print(f"{name}: {'PASS' if ok else 'FAIL'} (shape exp={exp.shape} act={act.shape})")
             if not ok:
                 all_ok = False
+
+        if not check_memory_layout(pcd):
+            all_ok = False
 
     print("\n=== ALL CHECKS PASSED ===" if all_ok else "\n=== FAILURES PRESENT ===")
     sys.exit(0 if all_ok else 1)
