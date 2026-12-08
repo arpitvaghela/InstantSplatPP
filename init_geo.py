@@ -139,6 +139,7 @@ class ModelOutputAdapter:
 
         all_pts3d, all_confs, all_depth2d, all_imgs = [], [], [], []
         all_intrinsics, all_extrinsics, all_focals = [], [], []
+        all_pts3d_cam = []
 
         for i, pred in enumerate(mapanything_output):
             for k in ("pts3d", "conf", "depth_z", "img_no_norm", "intrinsics", "camera_poses"):
@@ -151,6 +152,11 @@ class ModelOutputAdapter:
             img   = to_np(pred["img_no_norm"])      # (1,H,W,3) -> (H,W,3)
             K     = to_np(pred["intrinsics"])       # (1,3,3)   -> (3,3)
             c2w   = to_np(pred["camera_poses"])     # (1,4,4)   -> (4,4)
+            # Metric points in the OpenCV CAMERA frame. MapAnything re-centers its world
+            # frame on view 0 and discards absolute input poses, so downstream metric
+            # placement must use these per-view camera-frame points with GT extrinsics
+            # rather than the world-frame pts3d. Optional (VGGT path has no equivalent).
+            pts3d_cam = to_np(pred["pts3d_cam"]) if "pts3d_cam" in pred else None
 
             # ---- squeeze leading singleton dims ----
             if pts3d.ndim == 4 and pts3d.shape[0] == 1:
@@ -189,6 +195,17 @@ class ModelOutputAdapter:
             elif pts3d.ndim != 3:
                 raise ValueError(f"pts3d must be (H,W,3), got {pts3d.shape}")
 
+            # pts3d_cam -> (H,W,3), same normalization as pts3d
+            if pts3d_cam is not None:
+                if pts3d_cam.ndim == 4 and pts3d_cam.shape[0] == 1:
+                    pts3d_cam = pts3d_cam[0]
+                if pts3d_cam.ndim == 2 and pts3d_cam.shape[-1] == 3:
+                    H, W = depth.shape
+                    pts3d_cam = pts3d_cam.reshape(H, W, 3)
+                elif pts3d_cam.ndim != 3:
+                    raise ValueError(f"pts3d_cam must be (H,W,3), got {pts3d_cam.shape}")
+                all_pts3d_cam.append(pts3d_cam.astype(np.float32))
+
             # extrinsics: world->cam
             w2c = np.linalg.inv(c2w).astype(np.float32)
 
@@ -214,7 +231,7 @@ class ModelOutputAdapter:
         S, H, W = depthmaps_2d.shape[0], depthmaps_2d.shape[-2], depthmaps_2d.shape[-1]
         depthmaps = depthmaps_2d.reshape(S, -1).astype(np.float32)
 
-        return {
+        out = {
             'extrinsics_w2c': extrinsics.astype(np.float32),
             'intrinsics':      intrinsics.astype(np.float32),
             'pts3d':           pts3d.astype(np.float32),
@@ -223,6 +240,9 @@ class ModelOutputAdapter:
             'imgs':            imgs.astype(np.float32),
             'focals':          focals.astype(np.float32),
         }
+        if len(all_pts3d_cam) == S:
+            out['pts3d_cam'] = np.stack(all_pts3d_cam, axis=0).astype(np.float32)  # (S, H, W, 3)
+        return out
 
 
 

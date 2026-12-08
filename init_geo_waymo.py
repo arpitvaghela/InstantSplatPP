@@ -1,32 +1,42 @@
 """
-Batched init_geo (MapAnything) geometry initialization for processed Waymo scenes.
+Batched METRIC geometry initialization for processed Waymo scenes (StreetGaussians-style).
 
-For each frame_id in a scene, undistorts the fixed `cam_ids` camera views (default
-front / front-left / front-right), runs ONE MapAnything forward pass over all of them,
-and derives COLMAP-format geometry (poses + point cloud) for every "recon" camera
-combo: the full `cam_ids` set plus every leave-one-out subset. Since MapAnything
-already infers poses/points for every camera in `cam_ids` in that single pass, no
-extra model calls are needed per combo -- each combo just re-filters the same shared
-result (confidence-based downsampling, co-visibility masks) via `_finish_init_geo`,
-matching what `process_waymo.py`'s Phase 1 already does for a single recon/target pair.
+Unlike the original init_geo_waymo.py (which let MapAnything invent an arbitrary, non-metric
+world frame and required post-hoc alignment for camera-shift rendering), this version anchors
+every (frame, combo) reconstruction to GROUND-TRUTH metric poses:
 
-Loads the Waymo frames through a torch Dataset + DataLoader so undistortion and
-image loading (CPU-bound) happen in parallel worker processes, while the model
-(loaded once) stays busy running batched inference in the main process. Progress
-is reported with a rich progress bar.
+  * POSES are the GT Waymo poses in the GLOBAL world frame:
+        w2c = inv(ego_pose @ cam2ego @ OPENCV2DATASET)
+    written verbatim into sparse_*/{0,1}. Nothing pose-related is estimated. Training must run
+    WITHOUT --optim_pose so shift rendering stays exactly metric (shift = cam2ego[1,3] += d).
 
-Undistorted images are written once per (scene, frame, cam) into a shared,
-scene-level `images_undistorted/` folder (not duplicated per frame or per combo).
-Each frame's `instantsplat_work/<frame_id>/` directory gets a relative symlink
-`images -> ../../images_undistorted` so the COLMAP convention of
-`<source_path>/images/<name>` keeps resolving correctly for whatever consumes the
-output afterwards (e.g. process_waymo.py's Phase 2 train+render step).
+  * INTRINSICS are the GT calibration. Images are undistorted with a CENTERED principal point
+    (newCameraMatrix = [fx, fy, W/2, H/2] -- GT cx/cy are up to ~30 px off-center and the
+    FoV-based renderer assumes a centered pp) into `images_undistorted_c/`. cameras.bin/txt
+    carry [fx, fy, W/2, H/2], which is now the TRUE model of those images.
+
+  * POINTS come in three variants per combo, written to sparse_{combo}{variant}/0 for the
+    scene-005 pilot A/B (a --plain single-variant mode drops the suffix for the fleet run):
+      - "ma": MapAnything conditioned on GT poses + intrinsics (+ metric flag). The model
+        contributes GEOMETRY ONLY -- its echoed poses/focals are discarded in favor of GT.
+        Because MapAnything re-centers its world frame on view 0 (discarding the absolute
+        input pose), points are taken PER VIEW in the camera frame (`pts3d_cam`, metric) and
+        lifted to ego by the GT extrinsics `cam2ego @ OPENCV2DATASET`, then ego->global by
+        ego_pose. (Placing the world-frame `pts3d` with ego_pose instead misregisters the
+        cloud by several metres -- see masked_ma_points_ego.)
+      - "li": raw LiDAR (lidar/{frame}.bin, ego-frame metric points) colored by projection
+        into the combo cameras -- the pure StreetGaussians init.
+      - "fu": li + the ma points falling OUTSIDE LiDAR-occupied 0.5 m voxels (dense fill for
+        far field / above LiDAR reach).
+    Every variant dir also gets confidence.npy / confidence_dsp.npy (train.py loads
+    confidence_dsp.npy unconditionally; LiDAR points get a constant high confidence).
 
 Run inside the dedicated InstantSplat conda env, e.g.:
 
     module load cuda-12.1.1-gcc-12.1.0 gcc-11.2.0-gcc-11.2.0 mamba/latest
     source activate /data/yyang305/avaghel3/driving_recon/envs/instantsplat
-    python init_geo_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/training
+    python init_geo_waymo.py --data_root /scratch/avaghel3/datasets/waymo/processed/validation \
+        --scene_ids 005
 """
 import contextlib
 import csv
@@ -49,10 +59,24 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
-from dust3r.utils.device import to_numpy
-from utils.sfm_utils import load_images, compute_co_vis_masks, save_extrinsic, save_intrinsics
+from utils.sfm_utils import compute_co_vis_masks, save_extrinsic, save_intrinsics
 
 DEFAULT_MAPANYTHING_CKPT = "facebook/map-anything"
+
+# Carries a direction vector from OpenCV camera-local axes (x-right, y-down, z-forward) into
+# Waymo FLU camera-local axes (x-forward, y-left, z-up); right-multiplying a FLU cam2ego by this
+# yields an OpenCV-convention cam2ego (same convention as StreetGaussians' `opencv2camera`).
+OPENCV2DATASET = np.array([
+    [0.0, 0.0, 1.0, 0.0],
+    [-1.0, 0.0, 0.0, 0.0],
+    [0.0, -1.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+])
+
+VARIANTS = ("ma", "li", "fu")
+LIDAR_CONFIDENCE = 10.0   # sigmoid(10) ~= 1 -> minimum per-point lr modifier (trusted points)
+LIDAR_VOXEL_M = 0.5       # "fu": drop ma points inside LiDAR-occupied voxels of this size
+UNDISTORTED_DIR = "images_undistorted_c"  # centered-pp undistortion (NOT the old images_undistorted)
 
 
 @contextlib.contextmanager
@@ -79,30 +103,108 @@ def discover_scene_ids(data_root):
     return sorted(p.name for p in Path(data_root).iterdir() if p.is_dir() and (p / "images").is_dir())
 
 
-def load_waymo_intrinsics(scene_dir, cam_id):
+# ---------------------------------------------------------------------------
+# GT loaders (Waymo processed-scene layout)
+# ---------------------------------------------------------------------------
+
+def load_ego_pose(scene_dir, frame_id):
+    return np.loadtxt(os.path.join(scene_dir, "ego_pose", f"{frame_id}.txt")).reshape(4, 4)
+
+
+def load_cam2ego(scene_dir, cam_id):
+    """cam -> ego (4x4, FLU camera-local axes)."""
+    return np.loadtxt(os.path.join(scene_dir, "extrinsics", f"{cam_id}.txt")).reshape(4, 4)
+
+
+def load_intrinsics_raw(scene_dir, cam_id):
     fx, fy, cx, cy, k1, k2, p1, p2, k3 = np.loadtxt(os.path.join(scene_dir, "intrinsics", f"{cam_id}.txt"))
     K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=np.float64)
     D = np.array([k1, k2, p1, p2, k3], dtype=np.float64)
     return K, D
 
 
-def undistort_frame(scene_dir, frame_id, cam_ids, images_undistorted_dir):
-    """Undistort this frame's cam_ids images into the scene-level shared images_undistorted/ dir."""
-    images_undistorted_dir.mkdir(parents=True, exist_ok=True)
-    out_files = []
+def centered_K(K_raw, width, height):
+    """GT focal lengths with the principal point moved to the image center (the pinhole model
+    the FoV-based renderer actually implements)."""
+    Kc = K_raw.copy()
+    Kc[0, 2] = width / 2.0
+    Kc[1, 2] = height / 2.0
+    return Kc
+
+
+def gt_w2c_global(scene_dir, frame_id, cam_id):
+    """GT world->cam (OpenCV convention) in the metric Waymo GLOBAL frame."""
+    c2w = load_ego_pose(scene_dir, frame_id) @ load_cam2ego(scene_dir, cam_id) @ OPENCV2DATASET
+    return np.linalg.inv(c2w)
+
+
+# ---------------------------------------------------------------------------
+# Undistortion (centered principal point) + LiDAR
+# ---------------------------------------------------------------------------
+
+def undistort_frame_centered(scene_dir, frame_id, cam_ids, out_dir):
+    """Undistort this frame's images with newCameraMatrix = centered-pp GT K into out_dir.
+    Returns {cam_id: (path, W, H, Kc)}."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = {}
     for cam_id in cam_ids:
-        dst = images_undistorted_dir / f"{frame_id}_{cam_id}.jpg"
+        src = Path(scene_dir) / "images" / f"{frame_id}_{cam_id}.jpg"
+        dst = out_dir / f"{frame_id}_{cam_id}.jpg"
+        K_raw, D = load_intrinsics_raw(scene_dir, cam_id)
         if not dst.exists():
-            src = Path(scene_dir) / "images" / f"{frame_id}_{cam_id}.jpg"
             img = cv2.imread(str(src))
             if img is None:
                 raise FileNotFoundError(src)
-            K, D = load_waymo_intrinsics(scene_dir, cam_id)
-            undistorted = cv2.undistort(img, K, D, None, K)
-            cv2.imwrite(str(dst), undistorted)
-        out_files.append(str(dst))
-    return out_files
+            h, w = img.shape[:2]
+            Kc = centered_K(K_raw, w, h)
+            cv2.imwrite(str(dst), cv2.undistort(img, K_raw, D, None, Kc))
+        else:
+            h, w = cv2.imread(str(dst)).shape[:2]
+            Kc = centered_K(K_raw, w, h)
+        out[cam_id] = (str(dst), w, h, Kc)
+    return out
 
+
+def load_lidar_ego(scene_dir, frame_id):
+    """(M,3) metric ego-frame LiDAR points from lidar/{frame}.bin (float32 rows:
+    origins 3, points 3, flows 3, flow_class 1). Returns None if the file is absent."""
+    path = os.path.join(scene_dir, "lidar", f"{frame_id}.bin")
+    if not os.path.exists(path):
+        return None
+    raw = np.fromfile(path, dtype=np.float32)
+    if raw.size % 10 != 0:
+        return None
+    return raw.reshape(-1, 10)[:, 3:6].astype(np.float64)
+
+
+def project_lidar_to_cams(pts_ego, cam_ids, cam_info, cam2ego_by_cam):
+    """Per-camera visibility + sampled color for ego-frame LiDAR points.
+    Returns vis (M, S) bool and rgb (M, S, 3) uint8, ordered like cam_ids."""
+    M = pts_ego.shape[0]
+    S = len(cam_ids)
+    vis = np.zeros((M, S), dtype=bool)
+    rgb = np.zeros((M, S, 3), dtype=np.uint8)
+    pts_h = np.concatenate([pts_ego, np.ones((M, 1))], axis=1)
+    for s, cam_id in enumerate(cam_ids):
+        path, W, H, Kc = cam_info[cam_id]
+        w2c = np.linalg.inv(cam2ego_by_cam[cam_id] @ OPENCV2DATASET)
+        Xc = (w2c @ pts_h.T).T[:, :3]
+        z = Xc[:, 2]
+        front = z > 0.5
+        u = np.round(Kc[0, 0] * Xc[:, 0] / np.where(front, z, 1.0) + Kc[0, 2]).astype(np.int64)
+        v = np.round(Kc[1, 1] * Xc[:, 1] / np.where(front, z, 1.0) + Kc[1, 2]).astype(np.int64)
+        inb = front & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+        if inb.sum() == 0:
+            continue
+        img = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)
+        vis[:, s] = inb
+        rgb[inb, s] = img[v[inb], u[inb]]
+    return vis, rgb
+
+
+# ---------------------------------------------------------------------------
+# Combos
+# ---------------------------------------------------------------------------
 
 def leave_one_out_combos(cam_ids):
     """Full set + every (n-1)-sized subset, e.g. [0,1,2] -> [(0,1,2), (0,1), (0,2), (1,2)]."""
@@ -116,12 +218,12 @@ def combo_tag(combo):
     return "".join(str(c) for c in combo)
 
 
-class WaymoInitGeoDataset(Dataset):
-    """One item per (scene, frame): undistorts + loads that frame's cam_ids images.
+# ---------------------------------------------------------------------------
+# Dataset: one item per (scene, frame) -- undistortion, GT, LiDAR, MapAnything views
+# ---------------------------------------------------------------------------
 
-    Returns None on any per-frame failure (missing/corrupt image) so the collate_fn
-    can drop just that frame instead of losing the whole batch.
-    """
+class WaymoInitGeoDataset(Dataset):
+    """Returns None on any per-frame failure so collate can drop just that frame."""
 
     def __init__(self, jobs, cam_ids, console):
         self.jobs = jobs
@@ -134,23 +236,60 @@ class WaymoInitGeoDataset(Dataset):
     def __getitem__(self, idx):
         scene_id, scene_dir, frame_id = self.jobs[idx]
         work_dir = Path(scene_dir) / "instantsplat_work" / frame_id
-        images_undistorted_dir = Path(scene_dir) / "images_undistorted"
+        undist_dir = Path(scene_dir) / UNDISTORTED_DIR
         try:
             with suppress_output():
                 work_dir.mkdir(parents=True, exist_ok=True)
-                image_files = undistort_frame(scene_dir, frame_id, self.cam_ids, images_undistorted_dir)
+                cam_info = undistort_frame_centered(scene_dir, frame_id, self.cam_ids, undist_dir)
+
+                # (re)point the COLMAP-convention images symlink at the centered-pp folder
                 symlink = work_dir / "images"
-                if not symlink.exists():
-                    os.symlink(os.path.relpath(images_undistorted_dir, work_dir), symlink)
-                from mapanything.utils.image import load_images as mapanything_load_images
-                views = mapanything_load_images(image_files, verbose=False)
-                _, org_imgs_shape = load_images(image_files, size=512, verbose=False)
+                target = os.path.relpath(undist_dir, work_dir)
+                if symlink.is_symlink():
+                    if os.readlink(symlink) != target:
+                        symlink.unlink()
+                        os.symlink(target, symlink)
+                elif not symlink.exists():
+                    os.symlink(target, symlink)
+
+                ego_pose = load_ego_pose(scene_dir, frame_id)
+                cam2ego_by_cam = {c: load_cam2ego(scene_dir, c) for c in self.cam_ids}
+
+                # MapAnything views conditioned in the per-frame EGO frame (metric, small coords)
+                from mapanything.utils.image import preprocess_inputs
+                raw_views = []
+                for cam_id in self.cam_ids:
+                    path, W, H, Kc = cam_info[cam_id]
+                    img = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)
+                    c2w_ego_cv = (cam2ego_by_cam[cam_id] @ OPENCV2DATASET).astype(np.float32)
+                    raw_views.append({
+                        "img": img,
+                        "intrinsics": Kc.astype(np.float32),
+                        "camera_poses": c2w_ego_cv,
+                    })
+                views = preprocess_inputs(raw_views)
+
+                pts_lidar = load_lidar_ego(scene_dir, frame_id)
+                if pts_lidar is not None:
+                    lidar_vis, lidar_rgb = project_lidar_to_cams(
+                        pts_lidar, self.cam_ids, cam_info, cam2ego_by_cam)
+                else:
+                    lidar_vis = lidar_rgb = None
+
+                _, W0, H0, _ = cam_info[self.cam_ids[0]]
+                gt = {
+                    "ego_pose": ego_pose,
+                    "cam2ego": cam2ego_by_cam,
+                    "K": {c: cam_info[c][3] for c in self.cam_ids},
+                    "native_wh": (W0, H0),
+                }
         except Exception as e:
             self.console.log(f"[red]dataset item FAILED[/red] scene {scene_id} frame {frame_id}: {e}")
             return None
         return {
             "scene_id": scene_id, "frame_id": frame_id, "work_dir": work_dir,
-            "views": views, "org_imgs_shape": org_imgs_shape,
+            "views": views, "gt": gt,
+            "lidar_pts": pts_lidar, "lidar_vis": lidar_vis, "lidar_rgb": lidar_rgb,
         }
 
 
@@ -158,16 +297,20 @@ def collate_frames(batch):
     return [item for item in batch if item is not None]
 
 
+# ---------------------------------------------------------------------------
+# Batched conditioned inference
+# ---------------------------------------------------------------------------
+
 def run_batch_inference(model, batch, device):
-    """One MapAnything forward pass over cam_ids for every frame in `batch`."""
+    """One GT-conditioned MapAnything forward pass over cam_ids for every frame in `batch`."""
     from init_geo import ModelOutputAdapter
 
     num_views = len(batch[0]["views"])
     batched_views = []
     for j in range(num_views):
         stacked = dict(batch[0]["views"][j])
-        stacked["img"] = torch.cat([item["views"][j]["img"] for item in batch], dim=0).to(device)
-        stacked["true_shape"] = np.concatenate([item["views"][j]["true_shape"] for item in batch], axis=0)
+        for key in ("img", "intrinsics", "camera_poses"):
+            stacked[key] = torch.cat([item["views"][j][key] for item in batch], dim=0).to(device)
         batched_views.append(stacked)
 
     with suppress_output(), torch.no_grad():
@@ -186,128 +329,173 @@ def run_batch_inference(model, batch, device):
     return results
 
 
+# ---------------------------------------------------------------------------
+# Output writers
+# ---------------------------------------------------------------------------
+
 def store_ply_fast(path, xyz, rgb):
-    """Same output as utils.sfm_utils.storePly, without the pure-Python
-    `list(map(tuple, attributes))` row conversion -- assigns structured-array
-    columns directly instead, which is the dominant cost for large point clouds."""
     dtype = [('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
              ('nx', 'f4'), ('ny', 'f4'), ('nz', 'f4'),
              ('red', 'u1'), ('green', 'u1'), ('blue', 'u1')]
-
     elements = np.empty(xyz.shape[0], dtype=dtype)
     elements['x'], elements['y'], elements['z'] = xyz[:, 0], xyz[:, 1], xyz[:, 2]
     elements['nx'] = elements['ny'] = elements['nz'] = 0.0
     elements['red'], elements['green'], elements['blue'] = rgb[:, 0], rgb[:, 1], rgb[:, 2]
-
     PlyData([PlyElement.describe(elements, 'vertex')]).write(path)
 
 
-def save_points3D_fast(sparse_path, imgs, pts3d, confs, masks, save_txt_path, depth_threshold, max_pts_num=150 * 10**10):
-    """Same behavior as utils.sfm_utils.save_points3D(use_masks=True, save_all_pts=False),
-    just calling store_ply_fast instead of the slow storePly."""
-    imgs = to_numpy(imgs)
-    pts3d = to_numpy(pts3d)
-    confs = to_numpy(confs)
-    np.save(sparse_path / 'confidence.npy', confs)
-
-    masks = to_numpy(masks)
-    pts = np.concatenate([p[m] for p, m in zip(pts3d, masks)])
-    col = np.concatenate([p[m] for p, m in zip(imgs, masks)])
-    confs = np.concatenate([p[m] for p, m in zip(confs, masks.reshape(masks.shape[0], -1))])
-
-    pts = pts.reshape(-1, 3)
-    col = col.reshape(-1, 3) * 255.
-    confs = confs.reshape(-1, 1)
-
-    co_mask_dsp_pts_num = pts.shape[0]
-    conf_dsp_pts_num = None
-    if pts.shape[0] > max_pts_num:
-        confs_norm = (confs - np.min(confs)) / (np.max(confs) - np.min(confs)) + 1
-        weights = confs_norm.reshape(-1) / np.sum(confs_norm)
-        indices = np.random.choice(pts.shape[0], max_pts_num, replace=False, p=weights)
-        pts, col, confs = pts[indices], col[indices], confs[indices]
-        conf_dsp_pts_num = pts.shape[0]
-    np.save(sparse_path / 'confidence_dsp.npy', confs)
-
-    store_ply_fast(sparse_path / 'points3D.ply', pts, col)
-
-    vanilla_pts_num = pts3d.reshape(-1, 3).shape[0]
-    save_txt_path = Path(save_txt_path)
-    with open(save_txt_path / 'pts_num.txt', 'a') as f:
-        f.write(f"Depth threshold: {depth_threshold}\n")
-        f.write(f"Vanilla points num: {vanilla_pts_num}\n")
-        f.write(f"Co_Mask DSP points num: {co_mask_dsp_pts_num}\n")
-        f.write(f"Co_Mask DSP ratio: {co_mask_dsp_pts_num / vanilla_pts_num}\n")
-        if conf_dsp_pts_num is not None:
-            f.write(f"Conf_Mask DSP points num: {conf_dsp_pts_num}\n")
-            f.write(f"Conf_Mask DSP ratio: {conf_dsp_pts_num / vanilla_pts_num}\n")
-        f.write("\n")
-
-    return pts.shape[0]
+def write_points_dir(sparse0_path, pts, rgb_uint8, confs, note):
+    """points3D.ply + the confidence files train.py's per-point optimizer expects."""
+    confs = np.asarray(confs, dtype=np.float32).reshape(-1, 1)
+    np.save(sparse0_path / 'confidence.npy', confs)
+    np.save(sparse0_path / 'confidence_dsp.npy', confs)
+    store_ply_fast(sparse0_path / 'points3D.ply', pts.astype(np.float32), rgb_uint8)
+    with open(sparse0_path.parent / 'pts_num.txt', 'a') as f:
+        f.write(f"{note}: {pts.shape[0]} points\n")
 
 
-def write_combo_output(result, org_imgs_shape, work_dir, cam_ids, combo, image_suffix=".jpg"):
-    """Re-filter one frame's shared inference result for a single recon combo and write
-    COLMAP-format sparse_{combo}/{0,1} files (0 = recon geometry, 1 = held-out target poses)."""
+def save_intrinsics_gt(sparse_path, K_list, width, height, save_focals):
+    """GT per-camera PINHOLE at native resolution with centered pp: params [fx, fy, W/2, H/2].
+    (Reuses save_intrinsics with scale factor 1; fx == fy in the Waymo calibration.)"""
+    focals = np.array([K[0, 0] for K in K_list], dtype=np.float64)
+    save_intrinsics(sparse_path, focals, (width, height), (1, height, width, 3), save_focals=save_focals)
+
+
+def masked_ma_points_ego(result, combo, recon_pos, overlapping_masks, cam2ego_by_cam):
+    """Co-visibility-masked MapAnything points of one combo, mapped into the metric EGO
+    frame via GT poses.
+
+    MapAnything re-centers its world frame on view 0 and discards the absolute input
+    pose, so its world-frame `pts3d` cannot be placed with the ego pose (that was the
+    ~8.6 m misregistration bug). Instead we take each view's CAMERA-frame points
+    (`pts3d_cam`, metric, OpenCV axes) and lift them to ego with the GT extrinsics
+    `cam2ego @ OPENCV2DATASET` -- i.e. MapAnything supplies geometry only, GT supplies
+    placement (mirrors how the GT poses, not the echoed ones, are written to COLMAP)."""
+    if "pts3d_cam" not in result:
+        raise KeyError("adapter output missing 'pts3d_cam' (needed for GT placement)")
+    pts3d_cam = result["pts3d_cam"][recon_pos]   # (n, H, W, 3), OpenCV camera frame, metric
+    imgs = result["imgs"][recon_pos]
+    confs = result["confs"][recon_pos]
+    n = len(recon_pos)
+    masks = overlapping_masks.reshape(n, -1)
+    pts_l, col_l, conf_l = [], [], []
+    for k, cam in enumerate(combo):
+        m = masks[k]
+        pc = pts3d_cam[k].reshape(-1, 3)[m]
+        c2e = cam2ego_by_cam[cam] @ OPENCV2DATASET
+        pts_l.append(pc @ c2e[:3, :3].T + c2e[:3, 3])
+        col_l.append(imgs[k].reshape(-1, 3)[m])
+        conf_l.append(confs[k].reshape(-1)[m])
+    pts = np.concatenate(pts_l).astype(np.float64)
+    col = (np.concatenate(col_l) * 255.0).clip(0, 255).astype(np.uint8)
+    conf = np.concatenate(conf_l).astype(np.float32)
+    return pts, col, conf
+
+
+def ego_to_global(pts_ego, ego_pose):
+    return pts_ego @ ego_pose[:3, :3].T + ego_pose[:3, 3]
+
+
+def write_combo_output(result, gt, lidar, work_dir, cam_ids, combo, variants, plain, image_suffix=".jpg"):
+    """Write sparse_{combo}{variant}/{0,1} for one frame+combo: GT poses/intrinsics everywhere,
+    per-variant point clouds (ma / li / fu)."""
     tag = combo_tag(combo)
-    n_views = len(combo)
-    save_path = work_dir / f"sparse_{tag}"
-    sparse_0_path = save_path / "0"
-    sparse_1_path = save_path / "1"
-    sparse_0_path.mkdir(parents=True, exist_ok=True)
-    sparse_1_path.mkdir(parents=True, exist_ok=True)
-
+    frame_id = Path(work_dir).name
     pos_of = {cam: i for i, cam in enumerate(cam_ids)}
-    image_files = [str(work_dir / "images" / f"{Path(work_dir).name}_{cam}.jpg") for cam in cam_ids]
-
-    extrinsics_w2c = result["extrinsics_w2c"]
-    intrinsics = result["intrinsics"]
-    focals = result["focals"]
-    imgs = result["imgs"]
-    pts3d = result["pts3d"]
-    depthmaps = result["depthmaps"]
-    confs = result["confs"]
-
     recon_pos = [pos_of[c] for c in combo]
-    confs_recon = confs[recon_pos]
-    avg_conf_scores = confs_recon.mean(axis=(1, 2))
-    sorted_conf_indices = np.argsort(avg_conf_scores)[::-1]
+    target_only = [c for c in cam_ids if c not in combo]
 
+    ego_pose = gt["ego_pose"]
+    W, H = gt["native_wh"]
+    image_files = {c: str(work_dir / "images" / f"{frame_id}_{c}.jpg") for c in cam_ids}
+    w2c_by_cam = {c: np.linalg.inv(ego_pose @ gt["cam2ego"][c] @ OPENCV2DATASET) for c in cam_ids}
+
+    # --- MapAnything combo re-filtering (co-visibility in the EGO frame, model resolution) ---
+    confs_recon = result["confs"][recon_pos]
+    sorted_conf_indices = np.argsort(confs_recon.mean(axis=(1, 2)))[::-1]
     depth_thre = 0.01
     with suppress_output():
         overlapping_masks = compute_co_vis_masks(
-            sorted_conf_indices, depthmaps[recon_pos], pts3d[recon_pos],
-            intrinsics[recon_pos], extrinsics_w2c[recon_pos], imgs[recon_pos].shape,
-            depth_threshold=depth_thre,
+            sorted_conf_indices, result["depthmaps"][recon_pos], result["pts3d"][recon_pos],
+            result["intrinsics"][recon_pos], result["extrinsics_w2c"][recon_pos],
+            result["imgs"][recon_pos].shape, depth_threshold=depth_thre,
         )
         overlapping_masks = ~overlapping_masks
+    ma_pts_ego, ma_rgb, ma_conf = masked_ma_points_ego(
+        result, combo, recon_pos, overlapping_masks, gt["cam2ego"])
 
-        recon_image_files = [image_files[pos_of[c]] for c in combo]
-        recon_focals = np.repeat(focals[recon_pos][0], n_views)
-        save_extrinsic(sparse_0_path, extrinsics_w2c[recon_pos], recon_image_files, image_suffix)
-        save_intrinsics(sparse_0_path, recon_focals, org_imgs_shape, imgs.shape, save_focals=True)
-        save_points3D_fast(
-            sparse_0_path, imgs[recon_pos], pts3d[recon_pos], confs_recon.reshape(n_views, -1),
-            overlapping_masks, save_txt_path=str(save_path), depth_threshold=depth_thre,
-        )
+    # --- LiDAR points visible from this combo's cameras (first visible cam wins the color) ---
+    li_pts_ego = li_rgb = None
+    if lidar["pts"] is not None:
+        vis = lidar["vis"][:, recon_pos]
+        sel = vis.any(axis=1)
+        if sel.sum() > 0:
+            first = np.argmax(vis[sel], axis=1)          # index WITHIN the combo subset
+            cols = np.asarray(recon_pos)[first]          # -> column in the full cam_ids-ordered rgb
+            li_pts_ego = lidar["pts"][sel]
+            li_rgb = lidar["rgb"][sel][np.arange(first.size), cols]
 
-        target_only = [c for c in cam_ids if c not in combo]
-        if target_only:
-            target_pos = [pos_of[c] for c in target_only]
-            target_image_files = [image_files[pos_of[c]] for c in target_only]
-            target_focals = np.repeat(focals[recon_pos][0], len(target_only))
-            save_extrinsic(sparse_1_path, extrinsics_w2c[target_pos], target_image_files, image_suffix)
-            save_intrinsics(sparse_1_path, target_focals, org_imgs_shape, imgs.shape, save_focals=False)
+    for variant in variants:
+        suffix = "" if plain else variant
+        save_path = work_dir / f"sparse_{tag}{suffix}"
+        sparse_0 = save_path / "0"
+        sparse_1 = save_path / "1"
+        sparse_0.mkdir(parents=True, exist_ok=True)
+        sparse_1.mkdir(parents=True, exist_ok=True)
 
+        with suppress_output():
+            save_extrinsic(sparse_0, [w2c_by_cam[c] for c in combo],
+                           [image_files[c] for c in combo], image_suffix)
+            save_intrinsics_gt(sparse_0, [gt["K"][c] for c in combo], W, H, save_focals=True)
+            if target_only:
+                save_extrinsic(sparse_1, [w2c_by_cam[c] for c in target_only],
+                               [image_files[c] for c in target_only], image_suffix)
+                save_intrinsics_gt(sparse_1, [gt["K"][c] for c in target_only], W, H, save_focals=False)
+
+        if variant == "ma":
+            pts, rgb, conf = ma_pts_ego, ma_rgb, ma_conf
+        elif variant == "li":
+            if li_pts_ego is None:
+                raise RuntimeError(f"no LiDAR for frame {frame_id} (variant li)")
+            pts, rgb = li_pts_ego, li_rgb
+            conf = np.full(pts.shape[0], LIDAR_CONFIDENCE, dtype=np.float32)
+        elif variant == "fu":
+            if li_pts_ego is None:
+                raise RuntimeError(f"no LiDAR for frame {frame_id} (variant fu)")
+            keep = ~voxel_occupied(ma_pts_ego, li_pts_ego, LIDAR_VOXEL_M)
+            pts = np.concatenate([li_pts_ego, ma_pts_ego[keep]])
+            rgb = np.concatenate([li_rgb, ma_rgb[keep]])
+            conf = np.concatenate([np.full(li_pts_ego.shape[0], LIDAR_CONFIDENCE, dtype=np.float32),
+                                   ma_conf[keep]])
+        else:
+            raise ValueError(f"unknown variant {variant}")
+
+        write_points_dir(sparse_0, ego_to_global(pts, ego_pose), rgb, conf,
+                         note=f"{variant} frame {frame_id} combo {tag}")
+
+
+def voxel_occupied(query_pts, ref_pts, voxel_m, half_extent_m=256.0):
+    """Boolean mask: which query points (ego frame) fall into voxels occupied by ref points.
+    Points outside +-half_extent_m are reported unoccupied (LiDAR never reaches there)."""
+    def keys(pts, in_range):
+        n = int(2 * half_extent_m / voxel_m)  # cells per axis
+        v = np.floor(pts[in_range] / voxel_m).astype(np.int64) + n // 2
+        return (v[:, 0] * n + v[:, 1]) * n + v[:, 2]
+
+    lim = half_extent_m - voxel_m
+    q_in = np.all(np.abs(query_pts) < lim, axis=1)
+    r_in = np.all(np.abs(ref_pts) < lim, axis=1)
+    out = np.zeros(query_pts.shape[0], dtype=bool)
+    if q_in.any() and r_in.any():
+        out[q_in] = np.isin(keys(query_pts, q_in), np.unique(keys(ref_pts, r_in)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Timing (unchanged from the original pipeline)
+# ---------------------------------------------------------------------------
 
 class TimingLog:
-    """CSV log of per-stage wall time (data_wait / inference / write) to find the bottleneck.
-
-    One row per event. `write` rows also carry `queue_wait_s`: how long that frame's write
-    job sat in the pending queue before being drained -- a large queue_wait means the writer
-    pool can't keep up with the GPU+dataloader, i.e. writing is the bottleneck.
-    """
-
     FIELDS = ["timestamp", "event", "batch_idx", "scene_id", "frame_id", "frames_in_batch", "duration_s", "queue_wait_s"]
 
     def __init__(self, path):
@@ -315,7 +503,7 @@ class TimingLog:
         self.file = open(path, "w", newline="")
         self.writer = csv.DictWriter(self.file, fieldnames=self.FIELDS)
         self.writer.writeheader()
-        self.totals = {}  # event -> [count, sum_duration_s]
+        self.totals = {}
 
     def log(self, event, duration_s, **fields):
         row = {"timestamp": round(time.time(), 3), "event": event, "duration_s": round(duration_s, 4)}
@@ -326,19 +514,14 @@ class TimingLog:
         self.totals[event] = (n + 1, total + duration_s)
 
     def summary_lines(self):
-        lines = []
-        for event, (n, total) in self.totals.items():
-            lines.append(f"{event}: n={n} total={total:.1f}s avg={1000 * total / n:.1f}ms")
-        return lines
+        return [f"{event}: n={n} total={total:.1f}s avg={1000 * total / n:.1f}ms"
+                for event, (n, total) in self.totals.items()]
 
     def close(self):
         self.file.close()
 
 
 class NullTimingLog:
-    """No-op stand-in for TimingLog when --debug is not set, so the main loop doesn't
-    need to branch on args.debug at every log() call site."""
-
     def log(self, event, duration_s, **fields):
         pass
 
@@ -349,49 +532,44 @@ class NullTimingLog:
         pass
 
 
-def write_frame_combos(result, org_imgs_shape, work_dir_str, cam_ids, combos):
-    """Runs in a writer worker process: all 4 combos for one frame, off the GPU loop.
-
-    Returns the wall time actually spent writing (measured inside the worker), so the
-    main process can log it without conflating it with time spent queued behind others.
-    """
+def write_frame_combos(result, gt, lidar, work_dir_str, cam_ids, combos, variants, plain):
+    """Writer worker: all combos x variants for one frame."""
     start = time.perf_counter()
     work_dir = Path(work_dir_str)
     for combo in combos:
-        write_combo_output(result, org_imgs_shape, work_dir, cam_ids, combo)
+        write_combo_output(result, gt, lidar, work_dir, cam_ids, combo, variants, plain)
     return time.perf_counter() - start
 
 
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="Batched MapAnything init_geo for processed Waymo scenes.")
+    parser = argparse.ArgumentParser(description="Metric (GT-pose) MapAnything/LiDAR init_geo for processed Waymo scenes.")
     parser.add_argument("--data_root", type=str, required=True,
-                         help="Path to a split dir containing scene subfolders, e.g. .../waymo/processed/training")
-    parser.add_argument("--scene_ids", type=str, nargs="+", default=None,
-                         help="Restrict to specific scene ids (e.g. 000 001); defaults to every scene under data_root")
-    parser.add_argument("--cam_ids", type=parse_index_list, default="0,1,2",
-                         help="Comma-separated camera indices forming the full set; init_geo runs leave-one-out "
-                              "combos plus the full set for every frame, e.g. 0,1,2 -> {0,1,2},{0,1},{0,2},{1,2}")
+                        help="Path to a split dir containing scene subfolders, e.g. .../waymo/processed/validation")
+    parser.add_argument("--scene_ids", type=str, nargs="+", default=None)
+    parser.add_argument("--cam_ids", type=parse_index_list, default="0,1,2")
+    parser.add_argument("--variants", type=str, nargs="+", default=list(VARIANTS), choices=list(VARIANTS),
+                        help="Point-init variants to write (pilot A/B). Dirs are sparse_{combo}{variant}.")
+    parser.add_argument("--plain", action="store_true",
+                        help="Write the single requested variant WITHOUT a dir suffix (fleet mode, "
+                             "e.g. --variants fu --plain -> sparse_012)")
     parser.add_argument("--ckpt_path", type=str, default=DEFAULT_MAPANYTHING_CKPT)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--batch_size", type=int, default=8, help="Frames per MapAnything forward pass")
-    parser.add_argument("--num_workers", type=int, default=8, help="DataLoader workers for undistort + image loading")
-    parser.add_argument("--writer_workers", type=int, default=4,
-                         help="Background processes writing sparse_* COLMAP output, overlapped with GPU inference")
-    parser.add_argument("--debug", action="store_true",
-                         help="Enable timing diagnostics: per-stage CSV log (data_wait/inference/write) + summary")
-    parser.add_argument("--log_file", type=str, default=None,
-                         help="CSV timing log path (data_wait/inference/write durations); only used with --debug; "
-                              "defaults to <data_root>/init_geo_waymo_timing.csv")
-    parser.add_argument("--frame_ids", type=str, nargs="+", default=None,
-                         help="Explicit list of frame ids (e.g. 000 005 010); defaults to every frame in each scene")
+    parser.add_argument("--num_workers", type=int, default=8)
+    parser.add_argument("--writer_workers", type=int, default=4)
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--log_file", type=str, default=None)
+    parser.add_argument("--frame_ids", type=str, nargs="+", default=None)
     parser.add_argument("--start", type=int, default=None)
     parser.add_argument("--end", type=int, default=None)
     parser.add_argument("--step", type=int, default=1)
     args = parser.parse_args()
 
-    console = Console()
+    if args.plain and len(args.variants) != 1:
+        parser.error("--plain requires exactly one --variants entry")
 
+    console = Console()
     scene_ids = args.scene_ids if args.scene_ids is not None else discover_scene_ids(args.data_root)
 
     jobs = []
@@ -437,15 +615,12 @@ def main():
         console=console,
     )
 
-    # Writing sparse_* COLMAP output per frame is pure CPU/disk work (compute_co_vis_masks +
-    # several file writes, x4 combos). Running it in background worker processes lets the GPU
-    # start the next batch's inference immediately instead of waiting on it.
     max_pending = args.writer_workers * 2
 
     with progress, ProcessPoolExecutor(max_workers=args.writer_workers) as writer_pool:
-        task = progress.add_task("init_geo", total=len(jobs))
+        task = progress.add_task("init_geo (metric)", total=len(jobs))
         completed = 0
-        pending = []  # list of (future, submit_time, scene_id, frame_id, batch_idx)
+        pending = []
         batch_idx = 0
 
         def drain_one():
@@ -490,8 +665,10 @@ def main():
             timing.log("inference", time.perf_counter() - t0, batch_idx=batch_idx, frames_in_batch=len(batch))
 
             for item, result in zip(batch, results):
+                lidar = {"pts": item["lidar_pts"], "vis": item["lidar_vis"], "rgb": item["lidar_rgb"]}
                 future = writer_pool.submit(
-                    write_frame_combos, result, item["org_imgs_shape"], str(item["work_dir"]), args.cam_ids, combos,
+                    write_frame_combos, result, item["gt"], lidar, str(item["work_dir"]),
+                    args.cam_ids, combos, args.variants, args.plain,
                 )
                 pending.append((future, time.perf_counter(), item["scene_id"], item["frame_id"], batch_idx))
                 if len(pending) >= max_pending:

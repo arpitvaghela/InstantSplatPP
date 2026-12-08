@@ -6,16 +6,30 @@
 # Rotation perturbations (pitch/yaw/roll, degrees) are also in that frame:
 #   roll = about forward(x), pitch = about left(y), yaw = about up(z).
 #
-# shift_render_waymo.py converts both into MapAnything's own per-job world frame via the
-# scale+rotation alignment validated in verify_shift_alignment.py before rendering.
+# shift_render_waymo.py applies each shift as EXACT GT arithmetic on the camera mount
+# (shift_align.build_shifted_w2c: cam2ego translated/rotated, then ego_pose @ cam2ego @ opencv).
+# Nothing is estimated -- the reconstruction is already metric (GT poses, frozen in training).
+#
+# Shift set = NTA-IoU (ReconDreamer) lateral integers (left 1..5 m, right 1..3 m) scored on
+# cam 0, plus forward/backward +-1/+-3 for our own novel-view checks, plus a zero `base` render
+# (identical to the training view -- the reference for overlays / sanity).
 
 fixed:
+  - name: base
   - name: left_1m
     left_m: 1.0
+  - name: left_2m
+    left_m: 2.0
   - name: left_3m
     left_m: 3.0
+  - name: left_4m
+    left_m: 4.0
+  - name: left_5m
+    left_m: 5.0
   - name: right_1m
     left_m: -1.0
+  - name: right_2m
+    left_m: -2.0
   - name: right_3m
     left_m: -3.0
   - name: forward_1m
@@ -28,7 +42,7 @@ fixed:
     forward_m: -3.0
 
 random:
-  enabled: true
+  enabled: false
   num_samples: 5
   seed: 0
   forward_m: [-3.0, 3.0]
